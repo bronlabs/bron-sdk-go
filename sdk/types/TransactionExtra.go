@@ -12,7 +12,6 @@ type TransactionExtra struct {
 	FiatRamp *FiatRampExtra `json:"fiatRamp,omitempty"`
 	FromAccountID *string `json:"fromAccountId,omitempty"`
 	FromAddress *string `json:"fromAddress,omitempty"`
-	FromWorkspaceIcon *string `json:"fromWorkspaceIcon,omitempty"`
 	FromWorkspaceName *string `json:"fromWorkspaceName,omitempty"`
 	FromWorkspaceTag *string `json:"fromWorkspaceTag,omitempty"`
 	Loan *LoanExtra `json:"loan,omitempty"`
@@ -23,7 +22,6 @@ type TransactionExtra struct {
 	SigningRequestID *string `json:"signingRequestId,omitempty"`
 	ToAccountID *string `json:"toAccountId,omitempty"`
 	ToAddress *string `json:"toAddress,omitempty"`
-	ToWorkspaceIcon *string `json:"toWorkspaceIcon,omitempty"`
 	ToWorkspaceName *string `json:"toWorkspaceName,omitempty"`
 	ToWorkspaceTag *string `json:"toWorkspaceTag,omitempty"`
 	WithdrawTransactionID *string `json:"withdrawTransactionId,omitempty"`

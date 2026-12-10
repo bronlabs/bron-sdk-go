@@ -14,6 +14,7 @@ const (
 	ActivityType_NEW_ADDRESS_BOOK_RECORD ActivityType = "new-address-book-record"
 	ActivityType_UPDATE_ADDRESS_BOOK_RECORD ActivityType = "update-address-book-record"
 	ActivityType_DELETE_ADDRESS_BOOK_RECORD ActivityType = "delete-address-book-record"
+	ActivityType_RESTORE_ADDRESS_BOOK_RECORD ActivityType = "restore-address-book-record"
 	ActivityType_WORKSPACE_CREATION ActivityType = "workspace-creation"
 	ActivityType_WORKSPACE_SETTINGS_APPROVAL_UPDATE ActivityType = "workspace-settings-approval-update"
 	ActivityType_WORKSPACE_NAME_CHANGE ActivityType = "workspace-name-change"

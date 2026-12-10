@@ -6,6 +6,6 @@ type NFTAllowanceParams struct {
 	AssetID string `json:"assetId"`
 	FeeLevel *FeeLevel `json:"feeLevel,omitempty"`
 	NetworkFees *RequestedNetworkFees `json:"networkFees,omitempty"`
-	ToAddress *string `json:"toAddress,omitempty"`
+	ToAddress string `json:"toAddress"`
 	TokenID *string `json:"tokenId,omitempty"`
 }

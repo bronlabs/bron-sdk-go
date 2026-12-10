@@ -7,4 +7,5 @@ type IntentPairAsset struct {
 	Name *string `json:"name,omitempty"`
 	NetworkID string `json:"networkId"`
 	Symbol string `json:"symbol"`
+	SymbolID *string `json:"symbolId,omitempty"`
 }

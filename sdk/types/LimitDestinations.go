@@ -7,4 +7,5 @@ type LimitDestinations struct {
 	ToAddressBook *bool `json:"toAddressBook,omitempty"`
 	ToExternalAddresses *bool `json:"toExternalAddresses,omitempty"`
 	ToFirstTimeRecipients *bool `json:"toFirstTimeRecipients,omitempty"`
+	ToHighRiskRecipients *bool `json:"toHighRiskRecipients,omitempty"`
 }
