@@ -143,17 +143,12 @@ func (api *AssetsAPI) GetSymbols(ctx context.Context, query ...*types.SymbolsQue
 	return &result, err
 }
 
-func (api *AssetsAPI) GetSymbolByID(ctx context.Context, symbolId string, query ...*types.SymbolByIDQuery) (*types.Symbol, error) {
+func (api *AssetsAPI) GetSymbolByID(ctx context.Context, symbolId string) (*types.Symbol, error) {
 	path := fmt.Sprintf("/dictionary/symbols/%s", symbolId)
 	var result types.Symbol
-	var queryParam *types.SymbolByIDQuery
-	if len(query) > 0 && query[0] != nil {
-		queryParam = query[0]
-	}
 	options := http.RequestOptions{
 		Method: "GET",
 		Path:   path,
-		Query:  queryParam,
 	}
 	err := api.http.RequestWithContext(ctx, &result, options)
 	return &result, err
