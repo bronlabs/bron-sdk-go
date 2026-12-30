@@ -80,6 +80,7 @@ func (api *TransactionsAPI) SubscribeWithFilter(ctx context.Context, filter inte
 		URI:          fmt.Sprintf("/workspaces/%s/transactions", api.workspaceID),
 		Filter:       query,
 		ResumeFilter: s.resumeFilter,
+		OnFrame:      s.noteHistory,
 	})
 	if err != nil {
 		s.cancel()
@@ -148,11 +149,27 @@ func (s *TransactionsStream) resumeFilter() interface{} {
 	return query
 }
 
+func (s *TransactionsStream) noteHistory(f realtime.Frame) {
+	if s.historyDone.Load() || f.Status >= 400 {
+		return
+	}
+
+	var batch struct{ Transactions []json.RawMessage }
+	if err := json.Unmarshal(f.Body, &batch); err == nil && isAnswer(len(batch.Transactions)) {
+		s.historyDone.Store(true)
+	}
+}
+
+// isAnswer tells the answer to SUBSCRIBE from a live update, which always
+// carries one transaction. One transaction can be either: the history stays due.
+func isAnswer(transactions int) bool { return transactions != 1 }
+
 func (s *TransactionsStream) run(ctx context.Context) {
 	defer close(s.updates)
 	defer s.cancel()
 
 	started := s.liveOnly
+	historyRead := s.liveOnly
 
 	for f := range s.inner.Frames() {
 		if f.Status >= 400 {
@@ -194,13 +211,9 @@ func (s *TransactionsStream) run(ctx context.Context) {
 			return
 		}
 
-		// A live update always carries one transaction, so any other count is the
-		// answer to SUBSCRIBE. One transaction can be either: the history stays due.
-		answer := len(batch.Transactions) != 1
-		replay := answer || f.Resumed && !s.historyDone.Load()
-		if answer {
-			s.historyDone.Store(true)
-		}
+		answer := isAnswer(len(batch.Transactions))
+		replay := answer || f.Resumed && !historyRead
+		historyRead = historyRead || answer
 
 		if f.Resumed && started && len(batch.Transactions) == 0 {
 			continue

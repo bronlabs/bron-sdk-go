@@ -221,6 +221,42 @@ func TestSubscribe_AutoReconnect_SameCorrelationID(t *testing.T) {
 	}
 }
 
+func TestSubscribe_ResumeFilterSeesUnreadFrame(t *testing.T) {
+	srv := startServer(t)
+	defer srv.closeFn()
+
+	var received atomic.Bool
+	client := NewClient(srv.url, fakeJWK, WithSigner(nopSigner), WithStableThreshold(time.Nanosecond))
+	stream, err := client.Subscribe(context.Background(), Subscription{
+		URI:     "/transactions",
+		OnFrame: func(Frame) { received.Store(true) },
+		ResumeFilter: func() interface{} {
+			return map[string]interface{}{"received": received.Load()}
+		},
+	})
+	if err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	defer stream.Close()
+
+	if !srv.waitForConns(1, 2*time.Second) {
+		t.Fatal("no subscribe")
+	}
+	if err := srv.sendFrame(`{}`); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	srv.dropLatest()
+	if !srv.waitForConns(2, 5*time.Second) {
+		t.Fatal("no re-subscribe")
+	}
+
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	if got := srv.subEnvs[1]["uri"]; got != "/transactions?received=true" {
+		t.Errorf("re-subscribe uri = %v, want the filter chosen after the frame", got)
+	}
+}
+
 func TestSubscribe_BackoffEscalates_WhenServerDown(t *testing.T) {
 	// Start a server, dial through it once so the initial Subscribe()
 	// succeeds, then close the server entirely so re-dial fails repeatedly.

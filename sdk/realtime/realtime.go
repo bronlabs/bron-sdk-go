@@ -76,6 +76,7 @@ type Subscription struct {
 	URI           string
 	Filter        interface{}
 	ResumeFilter  func() interface{} // called for the filter of each re-subscribe; nil keeps Filter
+	OnFrame       func(Frame)        // called from the read loop for each frame about to be delivered, before a reconnect asks for ResumeFilter; must not block or call Close
 	CorrelationID string
 }
 
@@ -132,9 +133,10 @@ func (s *Stream) Reconnect(cause error) {
 
 	s.connMu.Lock()
 	s.dropCause = unavailable
+	conn := s.conn
 	s.connMu.Unlock()
 
-	s.closeConn()
+	_ = conn.Close()
 }
 
 // Close stops reconnects, best-effort UNSUBSCRIBE if the writer is idle,
@@ -768,6 +770,10 @@ func (s *Stream) serveOnce(ctx context.Context, reconnected bool) error {
 
 		frame.Resumed = reconnected
 		reconnected = false
+
+		if s.sub.OnFrame != nil {
+			s.sub.OnFrame(frame)
+		}
 
 		select {
 		case <-ctx.Done():
