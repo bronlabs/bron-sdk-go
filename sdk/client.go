@@ -1,8 +1,10 @@
 package sdk
 
 import (
+	"cmp"
 	"log/slog"
 	nethttp "net/http"
+	"strings"
 	"time"
 
 	"github.com/bronlabs/bron-sdk-go/sdk/api"
@@ -80,8 +82,8 @@ func WithRealtimeLifecycleHandler(fn func(realtime.LifecycleEvent)) ClientOption
 }
 
 // WithRealtimeLogger plugs a structured logger into the WebSocket transport.
-// Set the handler to LevelDebug for frame-level tracing (each ping, each
-// envelope, dial attempts). Default is silent.
+// Set the handler to LevelDebug for frame-level tracing (dial attempts,
+// subscriptions, frame sizes). Default is silent.
 func WithRealtimeLogger(l *slog.Logger) ClientOption {
 	return func(o *clientOptions) { o.rtLogger = l }
 }
@@ -92,11 +94,13 @@ func NewBronClientWithOptions(config BronClientConfig, opts ...ClientOption) *Br
 		opt(co)
 	}
 
+	baseURL := cmp.Or(strings.TrimSpace(config.BaseURL), "https://api.bron.org")
+
 	var httpClient *http.Client
 	if co.stdHTTP != nil {
-		httpClient = http.NewClientWithHTTP(config.BaseURL, config.APIKey, co.stdHTTP)
+		httpClient = http.NewClientWithHTTP(baseURL, config.APIKey, co.stdHTTP)
 	} else {
-		httpClient = http.NewClient(config.BaseURL, config.APIKey)
+		httpClient = http.NewClient(baseURL, config.APIKey)
 	}
 	if co.signer != nil {
 		httpClient.SetSigner(co.signer)
@@ -111,7 +115,7 @@ func NewBronClientWithOptions(config BronClientConfig, opts ...ClientOption) *Br
 	client := &BronClient{
 		http:        httpClient,
 		workspaceID: config.WorkspaceID,
-		baseURL:     config.BaseURL,
+		baseURL:     baseURL,
 		apiKey:      config.APIKey,
 	}
 
@@ -122,7 +126,7 @@ func NewBronClientWithOptions(config BronClientConfig, opts ...ClientOption) *Br
 	if co.rtLogger != nil {
 		rtOpts = append(rtOpts, realtime.WithLogger(co.rtLogger))
 	}
-	rt := realtime.NewClient(config.BaseURL, config.APIKey, rtOpts...)
+	rt := realtime.NewClient(baseURL, config.APIKey, rtOpts...)
 
 	client.Accounts = api.NewAccountsAPI(httpClient, config.WorkspaceID)
 	client.Balances = api.NewBalancesAPI(httpClient, config.WorkspaceID)

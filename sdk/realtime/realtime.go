@@ -285,7 +285,7 @@ func WithStableThreshold(d time.Duration) Option {
 // WithLogger plugs a structured logger in. Default is a discard handler.
 //
 // Levels used:
-//   - DEBUG: each frame received, each ping sent, dial attempts, envelopes
+//   - DEBUG: dial attempts, subscriptions, size of each frame received
 //   - INFO:  connect, disconnect, reconnect events
 //   - WARN:  reconnect-with-backoff (transient flap)
 //   - ERROR: terminal failures (e.g. server logout, non-recoverable error)

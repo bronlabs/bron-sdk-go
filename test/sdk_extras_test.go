@@ -84,6 +84,34 @@ func TestNoRetryPostAndAPIError(t *testing.T) {
 	}
 }
 
+func TestAPIErrorEmbedded(t *testing.T) {
+	cases := []struct {
+		name, body string
+		want       map[string]any
+	}{
+		{"with id", `{"error":"already-exists","message":"exists","_embedded":{"transactionId":"tx-1"}}`, map[string]any{"transactionId": "tx-1"}},
+		{"absent", `{"error":"no-funds","message":"no funds"}`, nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusConflict)
+				w.Write([]byte(c.body))
+			}))
+			defer ts.Close()
+
+			err := sdkhttp.NewClient(ts.URL, genMockJwk()).Request(nil, sdkhttp.RequestOptions{Method: "POST", Path: "/test"})
+			var apiErr *sdkhttp.APIError
+			if !errors.As(err, &apiErr) {
+				t.Fatalf("expected APIError, got %v", err)
+			}
+			if !reflect.DeepEqual(apiErr.Embedded, c.want) {
+				t.Fatalf("Embedded = %v, want %v", apiErr.Embedded, c.want)
+			}
+		})
+	}
+}
+
 func TestSignerDI(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		a := r.Header.Get("Authorization")

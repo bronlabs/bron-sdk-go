@@ -128,12 +128,14 @@ the triggering `Err`. Authorization tokens never appear in logs.
 
 ## Errors
 
-Non-2xx responses come back as `*http.APIError` (`Status`, `Code`, `Message`, `RequestID`):
+Non-2xx responses come back as `*http.APIError` (`Status`, `Code`, `Message`, `RequestID`, `Embedded`):
 
 ```go
 var apiErr *http.APIError
 if errors.As(err, &apiErr) { /* ... */ }
 ```
+
+`Embedded` holds the `_embedded` object of the error body when the API sends one. A repeated create answers `409 already-exists` with the existing id in `apiErr.Embedded["transactionId"]`.
 
 ## Retries
 

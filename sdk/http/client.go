@@ -30,6 +30,7 @@ type APIError struct {
 	Code      string
 	Message   string
 	RequestID string
+	Embedded  map[string]any
 }
 
 func (e *APIError) Error() string { return e.Message }
@@ -248,12 +249,13 @@ func (c *Client) parseAPIError(resp *http.Response, body []byte) error {
 		}
 	}
 	type errPayload struct {
-		ID               string `json:"id"`
-		Code             string `json:"code"`
-		Message          string `json:"message"`
-		Error            string `json:"error"`
-		ErrorDescription string `json:"error_description"`
-		RequestID        string `json:"requestId"`
+		ID               string         `json:"id"`
+		Code             string         `json:"code"`
+		Message          string         `json:"message"`
+		Error            string         `json:"error"`
+		ErrorDescription string         `json:"error_description"`
+		RequestID        string         `json:"requestId"`
+		Embedded         map[string]any `json:"_embedded"`
 	}
 	var p errPayload
 	_ = json.Unmarshal(body, &p)
@@ -280,5 +282,5 @@ func (c *Client) parseAPIError(resp *http.Response, body []byte) error {
 	if reqID == "" {
 		reqID = p.RequestID
 	}
-	return &APIError{Status: resp.StatusCode, Code: code, Message: msg, RequestID: reqID}
+	return &APIError{Status: resp.StatusCode, Code: code, Message: msg, RequestID: reqID, Embedded: p.Embedded}
 }
