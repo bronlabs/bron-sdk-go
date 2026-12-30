@@ -8,9 +8,11 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	sdk "github.com/bronlabs/bron-sdk-go/sdk"
 	"github.com/bronlabs/bron-sdk-go/sdk/auth"
 	sdkhttp "github.com/bronlabs/bron-sdk-go/sdk/http"
 	"github.com/bronlabs/bron-sdk-go/sdk/types"
@@ -164,5 +166,60 @@ func TestInitialismsPresent(t *testing.T) {
 	}
 	if _, ok := reflect.TypeOf(types.BalancesQuery{}).FieldByName("AccountIDs"); !ok {
 		t.Fatal("AccountIDs missing")
+	}
+}
+
+func TestRetryAfter(t *testing.T) {
+	for _, c := range []struct {
+		name, header string
+		wantCalls    int
+		wantWait     time.Duration
+	}{
+		{"short seconds", "1", 2, 0},
+		{"long seconds", "900", 1, 900 * time.Second},
+		{"short date", time.Now().Add(2 * time.Second).UTC().Format(http.TimeFormat), 2, 0},
+		{"long date", time.Now().Add(time.Hour).UTC().Format(http.TimeFormat), 1, time.Hour},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			var calls int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if atomic.AddInt32(&calls, 1) == 1 {
+					w.Header().Set("Retry-After", c.header)
+					w.WriteHeader(429)
+					return
+				}
+				_, _ = w.Write([]byte(`{}`))
+			}))
+			defer srv.Close()
+
+			client := sdk.NewBronClientWithOptions(
+				sdk.BronClientConfig{APIKey: genMockJwk(), WorkspaceID: "wexample", BaseURL: srv.URL},
+				sdk.WithRetryPolicy(sdkhttp.RetryPolicy{Max: 3, Base: time.Millisecond}))
+
+			started := time.Now()
+			_, err := client.Accounts.GetAccounts(context.Background())
+
+			if got := int(atomic.LoadInt32(&calls)); got != c.wantCalls {
+				t.Errorf("got %d calls, want %d", got, c.wantCalls)
+			}
+			if c.wantCalls > 1 {
+				if err != nil {
+					t.Errorf("err = %v", err)
+				}
+				return
+			}
+
+			var apiErr *sdkhttp.APIError
+			if !errors.As(err, &apiErr) {
+				t.Fatalf("err = %v, want an APIError", err)
+			}
+			if diff := c.wantWait - apiErr.RetryAfter; diff < 0 || diff > 5*time.Second {
+				t.Errorf("RetryAfter = %s, want %s", apiErr.RetryAfter, c.wantWait)
+			}
+			if elapsed := time.Since(started); elapsed > 5*time.Second {
+				t.Errorf("waited %s", elapsed)
+			}
+		})
 	}
 }

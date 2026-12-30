@@ -819,7 +819,9 @@ func (g *Generator) clearDirectory(dir, extension string) error {
 	}
 
 	for _, entry := range entries {
-		if !entry.IsDir() && strings.HasSuffix(entry.Name(), extension) {
+		handWritten := strings.HasSuffix(entry.Name(), "_stream.go") || strings.HasSuffix(entry.Name(), "_test.go")
+
+		if !entry.IsDir() && !handWritten && strings.HasSuffix(entry.Name(), extension) {
 			if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil {
 				return err
 			}

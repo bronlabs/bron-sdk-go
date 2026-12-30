@@ -5,7 +5,7 @@ Go SDK for the [Bron](https://bron.org) API. Auto-generated from the OpenAPI spe
 ## Install
 
 ```bash
-go get github.com/bronlabs/bron-sdk-go
+go get github.com/bronlabs/bron-sdk-go/sdk
 ```
 
 ## Authenticate
@@ -32,7 +32,7 @@ The SDK signs every request with a short-lived JWT (ES256). No token caching, no
 ctx := context.Background()
 
 accounts, _ := client.Accounts.GetAccounts(ctx)                                            // no filters
-accounts, _  = client.Accounts.GetAccounts(ctx, &types.AccountsQuery{Limit: ptr("50")})    // with filters
+accounts, _  = client.Accounts.GetAccounts(ctx, &types.AccountsQuery{Limit: new("50")})    // with filters
 
 netID, asset, addr := "ETH", "5000", "0x428C..."
 tx, err := client.Transactions.CreateTransaction(ctx, types.CreateTransaction{
@@ -82,9 +82,9 @@ if err := stream.Err(); err != nil {
 
 - **First frame** = historical match (same shape as `GetTransactions`).
 - **Subsequent frames** = live updates, each typically a single-element list. Filters apply to both phases.
-- **Skip the initial replay**: pass `Limit: ptr("0")`, or use `SubscribeWithFilter(ctx, map[string]interface{}{"limit": 0, ...})` when the typed `*string` field doesn't carry through (backend wants an integer).
-- **Always `defer stream.Close()`** — sends `UNSUBSCRIBE` and tears down the WebSocket. Channel closes when ctx is cancelled, `Close` is called, or the connection drops; check `stream.Err()` after for the cause.
-- **Proxy** is honored automatically via `BronClientConfig.Proxy` (or `HTTP_PROXY` / `HTTPS_PROXY` env vars). Inject a custom `*websocket.Dialer` via `realtime.WithDialer` if you need TLS or NetDial overrides.
+- **Skip the initial replay**: pass `Limit: new("0")`.
+- **Always `defer stream.Close()`** — sends `UNSUBSCRIBE` and tears down the WebSocket. The channel closes when ctx is cancelled, `Close` is called, or on an error the stream cannot recover from (a server logout, a 4xx answer, a `Retry-After` longer than a minute); check `stream.Err()` after for the cause.
+- **Proxy**: `BronClientConfig.Proxy` (or `HTTP_PROXY` / `HTTPS_PROXY` env vars) applies to both REST and WebSocket. With a malformed URL, such as `localhost:3128` without a scheme, every request and subscription returns `http.ErrInvalidProxy`. A client passed with `sdk.WithNetHTTPClient` keeps its own proxy settings for REST. Inject a custom `*websocket.Dialer` via `realtime.WithDialer` if you need TLS or NetDial overrides.
 
 ### Auto-reconnect
 
@@ -93,12 +93,15 @@ The transport keeps the subscription alive across server-initiated disconnects:
 - **Ping every 15s** so the server's ~60s idle timeout never fires.
 - **Transparent re-dial + re-SUBSCRIBE** on close 1006 / network drops / server restart, reusing the same `Correlation-Id` so log correlation stays stable.
 - **Linear backoff** 1s → 2s → … → 10s on flapping or dial failures; reset to 0 once a connection has been stable for 30s.
+- **424, 429 and 5xx answers** to the subscription are retried with the same backoff, or after `Retry-After` if that is up to a minute. A longer `Retry-After` or any other 4xx ends the stream.
 - **Close code 4000** (logout) ends the stream permanently — `stream.Err()` returns the sentinel.
 - **Close code 4001** (token refresh) reconnects with a fixed 1s delay.
 
-On every reconnect the server replays the snapshot frame again, so callers
-should be prepared to see duplicates. Use `Limit: ptr("0")` (or
-`SubscribeWithFilter` with `"limit": 0`) when only live updates matter.
+After a reconnect the stream reads the transactions whose `UpdatedAt` has moved
+while the connection was down and delivers them before the live updates. The
+history is not replayed. Only the current state of each transaction is delivered,
+not the statuses it went through in between, and an update can arrive twice around
+a reconnect. If that read fails, the stream reconnects and tries again.
 
 ### Observability
 
@@ -128,7 +131,7 @@ the triggering `Err`. Authorization tokens never appear in logs.
 
 ## Errors
 
-Non-2xx responses come back as `*http.APIError` (`Status`, `Code`, `Message`, `RequestID`, `Embedded`):
+Non-2xx responses come back as `*http.APIError` (`Status`, `Code`, `Message`, `RequestID`, `Embedded`, `RetryAfter`):
 
 ```go
 var apiErr *http.APIError
@@ -139,7 +142,7 @@ if errors.As(err, &apiErr) { /* ... */ }
 
 ## Retries
 
-Exponential backoff + jitter for idempotent verbs, honors `Retry-After`. Off by default.
+Exponential backoff + jitter for idempotent verbs, honors `Retry-After` up to a minute; a longer one returns the error at once, with the wait in `APIError.RetryAfter`. Off by default.
 
 ```go
 client := sdk.NewBronClientWithOptions(cfg,

@@ -19,10 +19,13 @@
 //     re-subscribe
 //   - close code 4000 (logout) ends the stream permanently
 //   - close code 4001 (token refresh) reconnects immediately with no backoff
+//   - a SUBSCRIBE answered with 424, 429 or 5xx is retried with the same backoff,
+//     or after Retry-After if that is up to a minute; any other error status is
+//     delivered to the caller as a frame
 //
-// On every reconnect the server replays the snapshot frame again (same as
-// frontend) — callers should be prepared to see duplicate items. The CLI
-// `--no-history` flag (limit=0) makes this a no-op.
+// On every reconnect the server replays the snapshot frame again, unless the
+// subscription sets ResumeFilter. The first frame of a new connection is
+// marked Resumed, so the caller can fetch what it missed in between.
 package realtime
 
 import (
@@ -45,6 +48,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/bronlabs/bron-sdk-go/sdk/auth"
+	"github.com/bronlabs/bron-sdk-go/sdk/http"
 )
 
 // Frame is one envelope received from the server.
@@ -52,6 +56,16 @@ type Frame struct {
 	Status  int
 	Headers map[string]string
 	Body    json.RawMessage // already unwrapped if the server sent a string-encoded JSON body
+	Resumed bool            // first frame after a reconnect: the subscription is live again, updates in between were missed
+}
+
+func (f Frame) retryAfter() time.Duration {
+	for name, value := range f.Headers {
+		if strings.EqualFold(name, "Retry-After") {
+			return http.ParseRetryAfter(value)
+		}
+	}
+	return 0
 }
 
 // Subscription describes what to subscribe to. URI is the same path you'd hit
@@ -61,6 +75,7 @@ type Frame struct {
 type Subscription struct {
 	URI           string
 	Filter        interface{}
+	ResumeFilter  func() interface{} // called for the filter of each re-subscribe; nil keeps Filter
 	CorrelationID string
 }
 
@@ -75,8 +90,10 @@ type Subscription struct {
 type Stream struct {
 	frames chan Frame
 	sub    Subscription
-	uri    string // filter-encoded URI (sent on every (re)subscribe)
+	uri    string // filter-encoded URI of the first subscribe
 	client *Client
+
+	startedAt time.Time
 
 	closeOnce sync.Once
 	cancelCtx context.CancelFunc
@@ -92,6 +109,8 @@ type Stream struct {
 	conn    *websocket.Conn
 	writeMu *sync.Mutex
 	closed  bool
+
+	dropCause error // set by Reconnect, taken by serveOnce
 }
 
 func (s *Stream) Frames() <-chan Frame { return s.frames }
@@ -99,6 +118,24 @@ func (s *Stream) Frames() <-chan Frame { return s.frames }
 // Err returns the reason the stream ended; nil for clean shutdown
 // (Close called, ctx cancel, server logout 4000).
 func (s *Stream) Err() error { return s.finalErr.load() }
+
+// StartedAt is the server time of the first connection, to the second.
+func (s *Stream) StartedAt() time.Time { return s.startedAt }
+
+// Reconnect drops the current connection and subscribes again after a pause.
+// cause is reported to the lifecycle handler as the reason.
+func (s *Stream) Reconnect(cause error) {
+	unavailable := &unavailableError{cause: cause}
+	if apiErr, ok := errors.AsType[*http.APIError](cause); ok {
+		unavailable.retryAfter = apiErr.RetryAfter
+	}
+
+	s.connMu.Lock()
+	s.dropCause = unavailable
+	s.connMu.Unlock()
+
+	s.closeConn()
+}
 
 // Close stops reconnects, best-effort UNSUBSCRIBE if the writer is idle,
 // and waits for the run loop to exit. Safe to call concurrently and
@@ -142,6 +179,15 @@ func (s *Stream) Close() error {
 		<-s.done
 	})
 	return nil
+}
+
+func (s *Stream) takeDropCause() error {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+
+	cause := s.dropCause
+	s.dropCause = nil
+	return cause
 }
 
 // closeConn closes the currently-installed connection (if any). Used by
@@ -228,19 +274,10 @@ func (k LifecycleKind) String() string {
 type Option func(*Client)
 
 // WithProxy makes the dialer route through proxyURL. Empty string falls back
-// to HTTP_PROXY / HTTPS_PROXY env vars; pass an explicit URL to override.
+// to HTTP_PROXY / HTTPS_PROXY env vars; a malformed URL fails every dial.
 func WithProxy(proxyURL string) Option {
 	return func(c *Client) {
-		if proxyURL == "" {
-			c.dialer.Proxy = nethttp.ProxyFromEnvironment
-			return
-		}
-		u, err := url.Parse(proxyURL)
-		if err != nil || u.Scheme == "" || u.Host == "" {
-			c.dialer.Proxy = nethttp.ProxyFromEnvironment
-			return
-		}
-		c.dialer.Proxy = nethttp.ProxyURL(u)
+		c.dialer.Proxy = http.ProxyFunc(proxyURL)
 	}
 }
 
@@ -373,7 +410,7 @@ func (c *Client) Subscribe(ctx context.Context, sub Subscription) (*Stream, erro
 	// First dial is synchronous: surface the error to the caller before we
 	// hand back a Stream. The caller's Subscribe() should fail fast on bad
 	// credentials, unreachable host, etc.
-	conn, mu, err := c.dialAndSubscribe(streamCtx, uri, sub.CorrelationID)
+	conn, mu, serverTime, err := c.dialAndSubscribe(streamCtx, uri, sub.CorrelationID)
 	if err != nil {
 		cancel()
 		return nil, err
@@ -382,6 +419,7 @@ func (c *Client) Subscribe(ctx context.Context, sub Subscription) (*Stream, erro
 	// stream yet. Subsequent reconnects use the same call site but go
 	// through runLoop, which handles the ok=false case.
 	stream.setConn(conn, mu)
+	stream.startedAt = serverTime
 
 	go stream.runLoop(streamCtx)
 
@@ -389,15 +427,16 @@ func (c *Client) Subscribe(ctx context.Context, sub Subscription) (*Stream, erro
 }
 
 // dialAndSubscribe opens a fresh WebSocket and sends one SUBSCRIBE envelope.
-// Returns the connection plus its write mutex; the caller owns lifecycle.
-func (c *Client) dialAndSubscribe(ctx context.Context, uri, correlationID string) (*websocket.Conn, *sync.Mutex, error) {
+// Returns the connection, its write mutex and the server time of the handshake;
+// the caller owns lifecycle.
+func (c *Client) dialAndSubscribe(ctx context.Context, uri, correlationID string) (*websocket.Conn, *sync.Mutex, time.Time, error) {
 	var jwk map[string]interface{}
 	if err := json.Unmarshal([]byte(c.apiKey), &jwk); err != nil {
-		return nil, nil, fmt.Errorf("realtime: parse api key as JWK: %w", err)
+		return nil, nil, time.Time{}, fmt.Errorf("realtime: parse api key as JWK: %w", err)
 	}
 	kid, _ := jwk["kid"].(string)
 	if kid == "" {
-		return nil, nil, fmt.Errorf("realtime: api key JWK is missing 'kid'")
+		return nil, nil, time.Time{}, fmt.Errorf("realtime: api key JWK is missing 'kid'")
 	}
 
 	// JWT signs (iat, method, uri, body). Wire body is `{}` since filters
@@ -413,15 +452,20 @@ func (c *Client) dialAndSubscribe(ctx context.Context, uri, correlationID string
 		Iat:        &iat,
 	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("realtime: sign jwt: %w", err)
+		return nil, nil, time.Time{}, fmt.Errorf("realtime: sign jwt: %w", err)
 	}
 
 	wsURL := httpToWs(c.baseURL) + "/ws"
 	c.log().Debug("realtime: dial", "url", wsURL, "uri", uri, "correlationId", correlationID)
-	conn, _, err := c.dialer.DialContext(ctx, wsURL, nil)
+	conn, resp, err := c.dialer.DialContext(ctx, wsURL, nil)
 	if err != nil {
 		c.log().Debug("realtime: dial failed", "url", wsURL, "err", err)
-		return nil, nil, fmt.Errorf("realtime: dial %s: %w", wsURL, err)
+		return nil, nil, time.Time{}, fmt.Errorf("realtime: dial %s: %w", wsURL, err)
+	}
+
+	serverTime, dateErr := nethttp.ParseTime(resp.Header.Get("Date"))
+	if dateErr != nil {
+		serverTime = c.clock()
 	}
 
 	subEnvelope := map[string]interface{}{
@@ -442,11 +486,11 @@ func (c *Client) dialAndSubscribe(ctx context.Context, uri, correlationID string
 	mu.Unlock()
 	if writeErr != nil {
 		_ = conn.Close()
-		return nil, nil, fmt.Errorf("realtime: send subscribe: %w", writeErr)
+		return nil, nil, time.Time{}, fmt.Errorf("realtime: send subscribe: %w", writeErr)
 	}
 
 	c.log().Debug("realtime: subscribed", "uri", uri, "correlationId", correlationID)
-	return conn, mu, nil
+	return conn, mu, serverTime, nil
 }
 
 // setConn installs a freshly-dialed connection. Returns false (and the
@@ -463,6 +507,7 @@ func (s *Stream) setConn(conn *websocket.Conn, mu *sync.Mutex) bool {
 	}
 	s.conn = conn
 	s.writeMu = mu
+	s.dropCause = nil
 	return true
 }
 
@@ -490,8 +535,10 @@ func (s *Stream) runLoop(ctx context.Context) {
 	attempt := 0
 	connectedAt := s.client.clock()
 
-	for {
-		err := s.serveOnce(ctx)
+	for reconnected := false; ; reconnected = true {
+		err := s.serveOnce(ctx, reconnected)
+
+		unavailable, isUnavailable := errors.AsType[*unavailableError](err)
 
 		// Terminal cases — don't reconnect.
 		if ctx.Err() != nil {
@@ -501,7 +548,7 @@ func (s *Stream) runLoop(ctx context.Context) {
 			s.finalErr.store(err)
 			return
 		}
-		if err != nil && !isReconnectable(err) && !errors.Is(err, errReauth) {
+		if err != nil && !isReconnectable(err) && !errors.Is(err, errReauth) && !isUnavailable {
 			s.finalErr.store(err)
 			return
 		}
@@ -515,6 +562,8 @@ func (s *Stream) runLoop(ctx context.Context) {
 			// Server-initiated token refresh — frontend does instant 1s.
 			backoff = tokenRefreshBackoff
 			attempt = 0
+		case isUnavailable:
+			backoff = max(nextBackoff(backoff), unavailable.retryAfter)
 		case s.client.clock().Sub(connectedAt) >= s.client.stableThreshold():
 			// Healthy conn that just dropped — first reconnect is immediate.
 			backoff = 0
@@ -562,7 +611,13 @@ func (s *Stream) reconnect(ctx context.Context, attempt *int, backoff *time.Dura
 		*attempt++
 		s.emit(LifecycleEvent{Kind: EventReconnecting, Attempt: *attempt, Backoff: *backoff, Err: lastErr})
 
-		conn, mu, derr := s.client.dialAndSubscribe(ctx, s.uri, s.sub.CorrelationID)
+		uri := s.uri
+		if s.sub.ResumeFilter != nil {
+			if resumed, err := encodeFilterToURI(s.sub.URI, s.sub.ResumeFilter()); err == nil {
+				uri = resumed
+			}
+		}
+		conn, mu, _, derr := s.client.dialAndSubscribe(ctx, uri, s.sub.CorrelationID)
 		if derr == nil {
 			// Parent ctx may have been canceled DURING the dial — if so,
 			// drop the brand-new conn and bail. Without this check, the
@@ -631,6 +686,16 @@ func (s *Stream) emit(evt LifecycleEvent) {
 // runLoop should reconnect immediately with no backoff.
 var errReauth = errors.New("realtime: server requested token refresh")
 
+type unavailableError struct {
+	cause      error
+	retryAfter time.Duration
+}
+
+func (e *unavailableError) Error() string {
+	return "realtime: temporarily unavailable: " + e.cause.Error()
+}
+func (e *unavailableError) Unwrap() error { return e.cause }
+
 // serveOnce runs read+ping for a single connection. Captures the conn and
 // writeMu at start so concurrent reconnects don't make pingLoop ping the
 // fresh socket. Spawns a ctx-watcher that force-closes the captured conn
@@ -641,8 +706,9 @@ var errReauth = errors.New("realtime: server requested token refresh")
 //   - nil on clean ctx cancel (Close() or parent ctx canceled)
 //   - errLogout on close code 4000
 //   - errReauth on close code 4001 (caller should reconnect immediately)
+//   - *unavailableError on a 424, 429 or 5xx answer, or after Reconnect
 //   - any other error if the connection ended unexpectedly
-func (s *Stream) serveOnce(ctx context.Context) error {
+func (s *Stream) serveOnce(ctx context.Context, reconnected bool) error {
 	s.connMu.Lock()
 	conn, mu := s.conn, s.writeMu
 	s.connMu.Unlock()
@@ -676,6 +742,9 @@ func (s *Stream) serveOnce(ctx context.Context) error {
 			if websocket.IsCloseError(err, closeCodeLogout) {
 				return errLogout
 			}
+			if cause := s.takeDropCause(); cause != nil {
+				return cause
+			}
 			if websocket.IsCloseError(err, closeCodeReauth) {
 				return errReauth
 			}
@@ -692,6 +761,13 @@ func (s *Stream) serveOnce(ctx context.Context) error {
 			"status", frame.Status,
 			"bodyBytes", len(frame.Body),
 		)
+
+		if retryAfter := frame.retryAfter(); http.Retryable(frame.Status, retryAfter) {
+			return &unavailableError{cause: fmt.Errorf("status=%d: %s", frame.Status, frame.Body), retryAfter: retryAfter}
+		}
+
+		frame.Resumed = reconnected
+		reconnected = false
 
 		select {
 		case <-ctx.Done():

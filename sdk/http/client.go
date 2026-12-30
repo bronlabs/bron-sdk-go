@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"math"
 	"math/rand"
 	"strconv"
 
@@ -31,6 +33,8 @@ type APIError struct {
 	Message   string
 	RequestID string
 	Embedded  map[string]any
+	// RetryAfter is how long the server asked to wait, 0 if it did not say.
+	RetryAfter time.Duration
 }
 
 func (e *APIError) Error() string { return e.Message }
@@ -52,6 +56,25 @@ type Client struct {
 func NewClient(baseURL, apiKey string) *Client {
 	return NewClientWithHTTP(baseURL, apiKey, &http.Client{Timeout: 30 * time.Second})
 }
+
+// ProxyFunc routes through proxyURL (scheme://[user:pass@]host:port). An empty
+// URL falls back to the HTTP_PROXY / HTTPS_PROXY env vars, a malformed one fails
+// every request.
+func ProxyFunc(proxyURL string) func(*http.Request) (*urlpkg.URL, error) {
+	proxyURL = strings.TrimSpace(proxyURL)
+	if proxyURL == "" {
+		return http.ProxyFromEnvironment
+	}
+
+	u, err := urlpkg.Parse(proxyURL)
+	if err != nil || u.Scheme == "" || u.Hostname() == "" {
+		return func(*http.Request) (*urlpkg.URL, error) { return nil, ErrInvalidProxy }
+	}
+	return http.ProxyURL(u)
+}
+
+// ErrInvalidProxy leaves the URL out: it can contain a password.
+var ErrInvalidProxy = errors.New("invalid proxy URL, want scheme://[user:pass@]host:port")
 
 func NewClientWithHTTP(baseURL, apiKey string, hc *http.Client) *Client {
 	if hc == nil {
@@ -169,15 +192,22 @@ func (c *Client) RequestWithContext(ctx context.Context, result interface{}, opt
 		defer resp.Body.Close()
 
 		if resp.StatusCode >= 400 {
-			// Retry on 429/5xx for idempotent methods
-			if (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500) && c.shouldRetry(options.Method, resp.StatusCode) && attempt < c.maxAttempts() {
-				if waitErr := c.sleepFromRetryAfterOrBackoff(ctx, resp, attempt); waitErr == nil {
+			retryAfter := ParseRetryAfter(resp.Header.Get("Retry-After"))
+
+			if Retryable(resp.StatusCode, retryAfter) && c.shouldRetry(options.Method, resp.StatusCode) && attempt < c.maxAttempts() {
+				var waitErr error
+				if retryAfter > 0 {
+					waitErr = c.sleepCtx(ctx, retryAfter)
+				} else {
+					waitErr = c.sleepBackoff(ctx, attempt, resp.StatusCode)
+				}
+				if waitErr == nil {
 					attempt++
 					continue
 				}
 			}
 			b, _ := io.ReadAll(resp.Body)
-			return c.parseAPIError(resp, b)
+			return NewAPIError(resp.StatusCode, resp.Header, b)
 		}
 
 		if result != nil {
@@ -201,19 +231,26 @@ func (c *Client) shouldRetry(method string, status int) bool {
 	return strings.EqualFold(method, http.MethodGet)
 }
 
-func (c *Client) sleepFromRetryAfterOrBackoff(ctx context.Context, resp *http.Response, attempt int) error {
-	if ra := resp.Header.Get("Retry-After"); ra != "" {
-		if secs, err := strconv.Atoi(ra); err == nil {
-			return c.sleepCtx(ctx, time.Duration(secs)*time.Second)
-		}
-		if t, err := http.ParseTime(ra); err == nil {
-			d := time.Until(t)
-			if d > 0 {
-				return c.sleepCtx(ctx, d)
-			}
-		}
+const maxRetryAfter = time.Minute
+
+// Retryable reports whether a request answered with status is worth repeating:
+// 424 (a failure behind the API), 429 and 5xx, unless the server asks to wait
+// longer than a minute.
+func Retryable(status int, retryAfter time.Duration) bool {
+	temporary := status == http.StatusFailedDependency || status == http.StatusTooManyRequests || status >= http.StatusInternalServerError
+	return temporary && retryAfter <= maxRetryAfter
+}
+
+// ParseRetryAfter reads a Retry-After header, either seconds or an HTTP date.
+// It returns 0 when the header is absent, malformed or in the past.
+func ParseRetryAfter(value string) time.Duration {
+	if secs, err := strconv.Atoi(value); err == nil {
+		return time.Duration(min(max(secs, 0), math.MaxInt32)) * time.Second
 	}
-	return c.sleepBackoff(ctx, attempt, resp.StatusCode)
+	if at, err := http.ParseTime(value); err == nil {
+		return max(time.Until(at), 0)
+	}
+	return 0
 }
 
 func (c *Client) sleepBackoff(ctx context.Context, attempt int, _ int) error {
@@ -237,13 +274,14 @@ func (c *Client) sleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func (c *Client) parseAPIError(resp *http.Response, body []byte) error {
+// NewAPIError reads an error answer of the API.
+func NewAPIError(status int, header http.Header, body []byte) *APIError {
 	// Bron public API exposes the trace id via the `Correlation-Id` response
 	// header AND as `id` in the error JSON body. Common alternate header
 	// spellings are checked too for cross-environment robustness.
 	var reqID string
 	for _, h := range []string{"Correlation-Id", "X-Correlation-ID", "X-Correlation-Id", "X-Request-ID", "X-Request-Id"} {
-		if v := resp.Header.Get(h); v != "" {
+		if v := header.Get(h); v != "" {
 			reqID = v
 			break
 		}
@@ -274,7 +312,7 @@ func (c *Client) parseAPIError(resp *http.Response, body []byte) error {
 		code = p.Error
 	}
 	if code == "" {
-		code = http.StatusText(resp.StatusCode)
+		code = http.StatusText(status)
 	}
 	if reqID == "" {
 		reqID = p.ID
@@ -282,5 +320,5 @@ func (c *Client) parseAPIError(resp *http.Response, body []byte) error {
 	if reqID == "" {
 		reqID = p.RequestID
 	}
-	return &APIError{Status: resp.StatusCode, Code: code, Message: msg, RequestID: reqID, Embedded: p.Embedded}
+	return &APIError{Status: status, Code: code, Message: msg, RequestID: reqID, Embedded: p.Embedded, RetryAfter: ParseRetryAfter(header.Get("Retry-After"))}
 }

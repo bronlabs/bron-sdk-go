@@ -19,7 +19,9 @@ type BronClientConfig struct {
 	BaseURL     string
 	// Proxy is an optional HTTP/HTTPS proxy URL applied to both REST and
 	// WebSocket transport. Format: scheme://[user:pass@]host:port. Leave
-	// empty to fall back to HTTP_PROXY / HTTPS_PROXY env vars.
+	// empty to fall back to HTTP_PROXY / HTTPS_PROXY env vars; with a malformed
+	// URL every request and subscription returns an error. A client set with
+	// WithNetHTTPClient keeps its own proxy settings for REST.
 	Proxy string
 }
 
@@ -99,6 +101,14 @@ func NewBronClientWithOptions(config BronClientConfig, opts ...ClientOption) *Br
 	var httpClient *http.Client
 	if co.stdHTTP != nil {
 		httpClient = http.NewClientWithHTTP(baseURL, config.APIKey, co.stdHTTP)
+	} else if config.Proxy != "" {
+		transport := &nethttp.Transport{}
+		if base, ok := nethttp.DefaultTransport.(*nethttp.Transport); ok {
+			transport = base.Clone()
+		}
+		transport.Proxy = http.ProxyFunc(config.Proxy)
+
+		httpClient = http.NewClientWithHTTP(baseURL, config.APIKey, &nethttp.Client{Timeout: 30 * time.Second, Transport: transport})
 	} else {
 		httpClient = http.NewClient(baseURL, config.APIKey)
 	}
