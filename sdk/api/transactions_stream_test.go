@@ -264,6 +264,59 @@ func TestStream_HistoryStaysDueUntilItArrives(t *testing.T) {
 	}
 }
 
+func TestStream_CatchUpFilters(t *testing.T) {
+	now := time.Now().UnixMilli()
+	ended := func(id string, endedAt int64) string {
+		return strings.Replace(tx(id, now+100, "completed"), "{", fmt.Sprintf(`{"terminatedAt":"%d",`, endedAt), 1)
+	}
+	all := []string{"t1:signed", "t2:new", "old:completed", "t1:completed", "t2:signed"}
+	withoutOld := []string{"t1:signed", "t2:new", "t1:completed", "t2:signed"}
+
+	for _, c := range []struct {
+		name, key string
+		value     interface{}
+		wantQuery string
+		wantRead  string
+		want      []string
+	}{
+		{"active", "isTerminated", false, "false", "", withoutOld},
+		{"active as a string", "isTerminated", "false", "false", "", withoutOld},
+		{"ended", "isTerminated", true, "true", "true", all},
+		{"asset", "assetIds", []string{"1"}, "1", "", all},
+		{"blockchain transaction", "blockchainTxId", "0xabc", "0xabc", "0xabc", all},
+		{"address", "toAddress", "0xabc", "0xabc", "0xabc", all},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			f := newFakeAPI(t)
+			f.onSubscribe = func(n int, conn *websocket.Conn) {
+				if n == 1 {
+					send(conn, 200, batch(tx("t1", now-9000, "signed"), tx("t2", now-9000, "new")))
+					return
+				}
+				send(conn, 200, batch())
+				hold(conn)
+			}
+			f.onRead = func(_ int, _ url.Values, w http.ResponseWriter) {
+				_, _ = w.Write(batch(ended("old", now-86400000), ended("t1", now+100), tx("t2", now+200, "signed")))
+			}
+
+			got := collect(t, f.subscribe(context.Background(), map[string]interface{}{c.key: c.value}), len(c.want))
+			assertEqual(t, got, c.want)
+
+			subscribes, reads := f.calls()
+			if sent := reads[0].Get(c.key); sent != c.wantRead {
+				t.Errorf("%s in the catch-up = %q, want %q", c.key, sent, c.wantRead)
+			}
+			for i, query := range subscribes {
+				if sent := query.Get(c.key); sent != c.wantQuery {
+					t.Errorf("%s in subscribe %d = %q, want %q", c.key, i+1, sent, c.wantQuery)
+				}
+			}
+		})
+	}
+}
+
 func TestStream_OneTransactionHistoryIsNotRepeated(t *testing.T) {
 	now := time.Now().UnixMilli()
 	f := newFakeAPI(t)

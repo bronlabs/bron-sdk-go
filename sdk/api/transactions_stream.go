@@ -31,7 +31,8 @@ const (
 // The first frame on the returned stream is the historical match (same shape
 // as GetTransactions); subsequent frames are live updates, each typically a
 // single-element transactions list. To skip the initial replay (only live
-// updates), pass a query with Limit set to "0".
+// updates), pass a query with Limit set to "0". Live updates ignore part of the
+// filters, IsTerminated and AssetIDs among them: check those in your loop.
 //
 // The stream survives dropped connections and 424, 429 or 5xx answers. After a
 // reconnect it reads the transactions whose UpdatedAt has moved in between and
@@ -237,7 +238,7 @@ func (s *TransactionsStream) catchUp(ctx context.Context) error {
 	}
 
 	newest := s.cursor
-	for _, query := range splitLongLists(s.query) {
+	for _, query := range splitLongLists(s.catchUpFilter()) {
 		last, err := s.readUpdates(ctx, query, from)
 		if err != nil {
 			return err
@@ -251,7 +252,22 @@ func (s *TransactionsStream) catchUp(ctx context.Context) error {
 	return nil
 }
 
+// catchUpFilter leaves out the filters that a transaction can stop matching on
+// its way: with them the read would miss its last update. blockchainTxId stays:
+// without it the server hides Bron Lock and external wallet transactions.
+func (s *TransactionsStream) catchUpFilter() map[string]interface{} {
+	filter := maps.Clone(s.query)
+	delete(filter, "assetIds")
+	if s.activeOnly() {
+		delete(filter, "isTerminated")
+	}
+	return filter
+}
+
+func (s *TransactionsStream) activeOnly() bool { return fmt.Sprint(s.query["isTerminated"]) == "false" }
+
 func (s *TransactionsStream) readUpdates(ctx context.Context, filter map[string]interface{}, from int64) (int64, error) {
+	gapStart := from
 	offset := 0
 
 	for {
@@ -277,7 +293,14 @@ func (s *TransactionsStream) readUpdates(ctx context.Context, filter map[string]
 		if count == 0 {
 			return from, nil
 		}
-		newest, _ := updatedAt(&page.Transactions[count-1])
+		newest, _ := unixMilli(page.Transactions[count-1].UpdatedAt)
+
+		if s.activeOnly() {
+			page.Transactions = slices.DeleteFunc(page.Transactions, func(tx types.Transaction) bool {
+				endedAt, ended := unixMilli(tx.TerminatedAt)
+				return ended && endedAt < gapStart
+			})
+		}
 
 		if !s.deliver(ctx, &page, true) {
 			return 0, ctx.Err()
@@ -312,7 +335,7 @@ func (s *TransactionsStream) deliver(ctx context.Context, batch *types.Transacti
 }
 
 func (s *TransactionsStream) isNew(tx *types.Transaction, replay bool) bool {
-	at, ok := updatedAt(tx)
+	at, ok := unixMilli(tx.UpdatedAt)
 	if !ok {
 		return true
 	}
@@ -337,11 +360,11 @@ func (s *TransactionsStream) isNew(tx *types.Transaction, replay bool) bool {
 	return true
 }
 
-func updatedAt(tx *types.Transaction) (int64, bool) {
-	if tx.UpdatedAt == nil {
+func unixMilli(value *string) (int64, bool) {
+	if value == nil {
 		return 0, false
 	}
-	at, err := strconv.ParseInt(*tx.UpdatedAt, 10, 64)
+	at, err := strconv.ParseInt(*value, 10, 64)
 	return at, err == nil
 }
 

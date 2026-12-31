@@ -81,7 +81,7 @@ if err := stream.Err(); err != nil {
 ```
 
 - **First frame** = historical match (same shape as `GetTransactions`).
-- **Subsequent frames** = live updates, each typically a single-element list. Filters apply to both phases.
+- **Subsequent frames** = live updates, each typically a single-element list. The `IsTerminated`, `AssetIDs`, `BlockchainTxID`, `LoanID`, `IsTestnet`, `CanSignWithDeviceID` and address filters (`ToAccountID` included) do not apply to live updates: check them in your loop.
 - **Skip the initial replay**: pass `Limit: new("0")`.
 - **Always `defer stream.Close()`** — sends `UNSUBSCRIBE` and tears down the WebSocket. The channel closes when ctx is cancelled, `Close` is called, or on an error the stream cannot recover from (a server logout, a 4xx answer, a `Retry-After` longer than a minute); check `stream.Err()` after for the cause.
 - **Proxy**: `BronClientConfig.Proxy` (or `HTTP_PROXY` / `HTTPS_PROXY` env vars) applies to both REST and WebSocket. With a malformed URL, such as `localhost:3128` without a scheme, every request and subscription returns `http.ErrInvalidProxy`. A client passed with `sdk.WithNetHTTPClient` keeps its own proxy settings for REST. Inject a custom `*websocket.Dialer` via `realtime.WithDialer` if you need TLS or NetDial overrides.
@@ -102,6 +102,10 @@ while the connection was down and delivers them before the live updates. The
 history is not replayed. Only the current state of each transaction is delivered,
 not the statuses it went through in between, and an update can arrive twice around
 a reconnect. If that read fails, the stream reconnects and tries again.
+
+That read applies your filters except `AssetIDs` and `IsTerminated: false`, because a
+transaction can stop matching those on its way. So a transaction that ended while the
+connection was down is delivered too, if it matches the other filters.
 
 ### Observability
 
